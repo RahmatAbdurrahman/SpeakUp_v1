@@ -1,0 +1,213 @@
+openapi: 3.0.3
+info:
+  title: SpeakUp Edge Functions API
+  version: 0.1.0
+  description: >
+    Kontrak untuk seluruh Supabase Edge Function yang jadi satu-satunya pintu ke
+    Gemini API dan penerbit token LiveKit. Flutter client HANYA boleh
+    panggil endpoint di bawah ini untuk hal-hal yang butuh secret (Gemini key,
+    LiveKit API secret) — lihat ARCHITECTURE.md dan AGENTS.md.
+
+    RPC Postgres (join_match_queue, invite_partner_by_username,
+    switch_duet_turn, increment_viewer_count, get_weekly_leaderboard) TIDAK
+    tercakup di sini (bukan endpoint REST) — lihat SPEC.md §4.
+servers:
+  - url: https://<project-ref>.supabase.co/functions/v1
+security:
+  - supabaseAuth: []
+
+paths:
+  /generate-notes:
+    post:
+      summary: Generate Notes dari PDF materi yang diupload user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [simulation_id, pdf_storage_path]
+              properties:
+                simulation_id: { type: string, format: uuid }
+                pdf_storage_path: { type: string }
+      responses:
+        '200':
+          description: Notes berhasil dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notes: { type: string }
+        '422':
+          description: >
+            PDF gagal diparse (edge case 11.1). Client HARUS fallback ke
+            text-area manual, sesi tidak boleh dibatalkan.
+        '429':
+          description: Rate/quota Gemini tercapai di level project.
+
+  /analyze-cv:
+    post:
+      summary: >
+        Analisis CV/portofolio untuk kategori Interview. Hasilnya BUKAN notes
+        yang ditampilkan ke user — jadi konteks untuk generate-live-questions
+        (lihat ARCHITECTURE.md). Jangan disalahartikan sebagai varian dari
+        generate-notes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [simulation_id, pdf_storage_path]
+              properties:
+                simulation_id: { type: string, format: uuid }
+                pdf_storage_path: { type: string }
+      responses:
+        '200':
+          description: Konteks kandidat dibuat dan disimpan ke simulation_materials.candidate_context
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  candidate_context: { type: string }
+        '422':
+          description: >
+            CV/portofolio gagal diparse. Client HARUS fallback ke text-area
+            manual, sesi tidak boleh dibatalkan (pola sama seperti generate-notes).
+        '429':
+          description: Rate/quota Gemini tercapai di level project.
+
+  /get-live-token:
+    post:
+      summary: Terbitkan token akses LiveKit/Agora yang short-lived
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [room_id, role]
+              properties:
+                room_id: { type: string }
+                role: { type: string, enum: [broadcaster, viewer] }
+      responses:
+        '200':
+          description: Token diterbitkan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  expires_in: { type: integer, description: "detik" }
+
+  /analyze-session:
+    post:
+      summary: >
+        Analisis sesi selesai — kirim audio + transcript + hasil ML on-device
+        ke Gemini (bukan video mentah, lihat ARCHITECTURE.md).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, audio_storage_path, on_device_metrics]
+              properties:
+                session_id: { type: string, format: uuid }
+                audio_storage_path: { type: string }
+                on_device_metrics:
+                  type: object
+                  description: >
+                    Hasil MediaPipe/ML Kit dari client (gaze %, gesture count)
+                    — dikirim bareng, tidak dihitung ulang di server.
+                session_status:
+                  type: string
+                  enum: [completed, interrupted]
+                  default: completed
+                duration_recorded_seconds:
+                  type: integer
+                  description: Wajib diisi kalau session_status = interrupted (edge case 11.4)
+      responses:
+        '200':
+          description: Metrics tersimpan ke simulation_metrics
+        '202':
+          description: Diproses async — client dengar Realtime channel untuk status
+
+  /generate-feedback:
+    post:
+      summary: Generate feedback akhir (penilaian, saran, motivasi)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id]
+              properties:
+                session_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Feedback tersimpan ke simulation_feedback (independen dari audio_url)
+
+  /generate-live-questions:
+    post:
+      summary: >
+        Fallback Q&A dari AI kalau tidak ada viewer asli terdeteksi. Untuk
+        kategori interview, Edge Function ini WAJIB tarik candidate_context
+        dari simulation_materials (lihat ARCHITECTURE.md) supaya pertanyaan
+        personal — bukan generic.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, kategori]
+              properties:
+                session_id: { type: string, format: uuid }
+                kategori: { type: string, enum: [spontan, kelas, lomba, interview] }
+      responses:
+        '200':
+          description: Daftar pertanyaan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  questions:
+                    type: array
+                    items: { type: string }
+                    description: "1–2 item untuk kategori spontan, 3–5 untuk kategori lain (spec 6.5)"
+
+  /delete-account:
+    post:
+      summary: >
+        [2026-08-25] Hapus akun & seluruh PII/rekaman permanen (PRD §9.5).
+        Butuh service role (Admin API + hapus lintas-RLS di Storage), tidak
+        pernah dari client langsung.
+      responses:
+        '200':
+          description: Akun & data terhapus; client sign-out lokal setelahnya
+
+  /send-streak-reminders:
+    post:
+      summary: >
+        [2026-08-25, TASK-H4] HANYA dipanggil pg_cron (jadwal harian), BUKAN
+        endpoint yang pernah dipanggil client — otentikasi CRON_SECRET custom
+        di header Authorization, verify_jwt sengaja false.
+      security: []
+      responses:
+        '200':
+          description: "{ sent, checked } — jumlah push FCM terkirim"
+        '401':
+          description: CRON_SECRET tidak cocok
+
+components:
+  securitySchemes:
+    supabaseAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
